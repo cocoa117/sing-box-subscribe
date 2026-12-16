@@ -1,5 +1,6 @@
 import json, os, tool, time, requests, sys, importlib, argparse, yaml, ruamel.yaml
 import re
+import ipaddress
 from datetime import datetime
 from urllib.parse import urlparse
 from collections import OrderedDict
@@ -9,7 +10,52 @@ from gh_proxy_helper import set_gh_proxy
 
 parsers_mod = {}
 providers = None
+clash_doh_servers = []
 color_code = [31, 32, 33, 34, 35, 36, 91, 92, 93, 94, 95, 96]
+
+
+def _is_ip_address(value):
+    try:
+        ipaddress.ip_address(str(value))
+        return True
+    except ValueError:
+        return False
+
+
+def _extract_clash_doh_servers(dns_cfg):
+    """Extract HTTPS DoH servers from a Clash YAML dns.nameserver list."""
+    if not isinstance(dns_cfg, dict):
+        return []
+    nameservers = dns_cfg.get('nameserver') or []
+    if not isinstance(nameservers, list):
+        return []
+    added_tags = []
+    for entry in nameservers:
+        if not isinstance(entry, str) or not entry.startswith('https://'):
+            continue
+        parsed = urlparse(entry)
+        if not parsed.hostname:
+            continue
+        port = parsed.port or 443
+        path = parsed.path or '/dns-query'
+        # Deduplicate by (server, port, path)
+        existing = next(
+            (s for s in clash_doh_servers if s['server'] == parsed.hostname and s['server_port'] == port and s['path'] == path),
+            None
+        )
+        if existing:
+            added_tags.append(existing['tag'])
+            continue
+        tag = f"clash_doh_{len(clash_doh_servers) + 1}"
+        clash_doh_servers.append({
+            'tag': tag,
+            'type': 'https',
+            'server': parsed.hostname,
+            'server_port': port,
+            'path': path,
+        })
+        added_tags.append(tag)
+    return added_tags
 
 
 def loop_color(text):
@@ -154,8 +200,20 @@ def get_nodes(url):
     # print (content)
     if type(content) == dict:
         if 'proxies' in content:
+            hosts_map = content.get('hosts') if isinstance(content.get('hosts'), dict) else {}
+            doh_tags = _extract_clash_doh_servers(content.get('dns'))
+            primary_doh_tag = doh_tags[0] if doh_tags else None
             share_links = []
             for proxy in content['proxies']:
+                if isinstance(proxy, dict) and hosts_map:
+                    srv = proxy.get('server')
+                    if srv in hosts_map:
+                        mapped = hosts_map[srv]
+                        if isinstance(mapped, list) and mapped:
+                            mapped = mapped[0]
+                        if isinstance(mapped, str) and mapped:
+                            proxy = dict(proxy)
+                            proxy['server'] = mapped
                 share_links.append(clash2v2ray(proxy))
             data = '\n'.join(share_links)
             data = parse_content(data)
@@ -165,6 +223,14 @@ def get_nodes(url):
                     processed_list.extend([item[0], item[1]])  # 处理shadowtls
                 else:
                     processed_list.append(item)
+            if primary_doh_tag:
+                for node in processed_list:
+                    srv = node.get('server')
+                    if srv and not _is_ip_address(srv):
+                        node['domain_resolver'] = {
+                            'server': primary_doh_tag,
+                            'strategy': 'ipv4_only'
+                        }
             return processed_list
         elif 'outbounds' in content:
             outbounds = []
@@ -196,6 +262,7 @@ def parse_content(content):
         factory = get_parser(t)
         if not factory:
             continue
+        node = None
         try:
             node = factory(t)
         except Exception as e:  #节点解析失败，跳过
@@ -297,16 +364,10 @@ def get_content_form_file(url):
     # print('Đang tải link đăng ký: \033[31m' + url + '\033[0m')
     # encoding = tool.get_encoding(url)
     file_extension = os.path.splitext(url)[1]  # 获取文件的后缀名
-    if file_extension.lower() == '.yaml':
+    if file_extension.lower() in ('.yaml', '.yml'):
         with open(url, 'rb') as file:
             content = file.read()
-        yaml_data = dict(yaml.safe_load(content))
-        share_links = []
-        for proxy in yaml_data['proxies']:
-            share_links.append(clash2v2ray(proxy))
-        node = '\n'.join(share_links)
-        processed_list = tool.noblankLine(node)
-        return processed_list
+        return dict(yaml.safe_load(content))
     else:
         data = tool.readFile(url)
         data = bytes.decode(data, encoding='utf-8')
@@ -507,6 +568,29 @@ def combin_to_config(config, data):
     for group in data:
         temp_outbounds.extend(data[group])
     config['outbounds'] = config_outbounds + temp_outbounds
+    # 注入 Clash 订阅自带的私有 DoH 服务器（用于解析国内中转域名）
+    if clash_doh_servers and 'dns' in config and 'servers' in config['dns']:
+        direct_tag = direct_item['tag'] if direct_item else 'direct'
+        default_resolver = config.get('route', {}).get('default_domain_resolver')
+        if isinstance(default_resolver, dict):
+            base_dns_tag = default_resolver.get('server')
+        elif isinstance(default_resolver, str):
+            base_dns_tag = default_resolver
+        else:
+            base_dns_tag = config['dns'].get('final')
+        existing_dns_tags = {s.get('tag') for s in config['dns']['servers']}
+        for doh in clash_doh_servers:
+            if doh['tag'] in existing_dns_tags:
+                continue
+            doh_entry = dict(doh)
+            doh_entry['detour'] = direct_tag
+            if base_dns_tag:
+                doh_entry['domain_resolver'] = {
+                    'server': base_dns_tag,
+                    'strategy': 'ipv4_only'
+                }
+            config['dns']['servers'].append(doh_entry)
+            existing_dns_tags.add(doh['tag'])
     # 自动配置路由规则到dns规则，避免dns泄露
     dns_tags = [server.get('tag') for server in config['dns']['servers']]
     asod = providers.get("auto_set_outbounds_dns")
